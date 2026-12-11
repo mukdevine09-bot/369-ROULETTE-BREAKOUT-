@@ -1,0 +1,157 @@
+
+name: Build 369 Breakout Roulette APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "*.zip"
+      - ".github/workflows/build-apk.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Download repository files
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Install Java
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # 3. Locate Android SDK
+      - name: Locate Android SDK
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "ERROR: Android SDK directory not found: $SDK_ROOT"
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          echo "Android SDK found at: $SDK_ROOT"
+
+      # 4. Find and run the real SDK manager
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+
+          SDKMANAGER=$(find "$SDK_ROOT" \
+            -type f -name sdkmanager | sort -V | tail -n 1)
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found."
+            find "$SDK_ROOT" -maxdepth 5 -type f -name sdkmanager
+            exit 1
+          fi
+
+          echo "Using SDK manager: $SDKMANAGER"
+
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+          yes | "$SDKMANAGER" --licenses || true
+
+          "$SDKMANAGER" --install \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "platform-tools"
+
+      # 5. Install Gradle
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      # 6. Find and extract the project ZIP
+      - name: Extract Android project ZIP
+        shell: bash
+        run: |
+          ARCHIVE="369_BREAKOUT_ROULETTE_CLEAN_MOBILE_NO_BOTTOM_NAV.zip"
+
+          if [ ! -f "$ARCHIVE" ]; then
+            ARCHIVE=$(find . -maxdepth 1 -type f \
+              -name '369_BREAKOUT_ROULETTE*.zip' \
+              ! -name '*WORKFLOW*' \
+              -print -quit)
+          fi
+
+          if [ -z "$ARCHIVE" ] || [ ! -f "$ARCHIVE" ]; then
+            echo "ERROR: Project ZIP not found in repository root."
+            echo "Repository files:"
+            ls -la
+            exit 1
+          fi
+
+          echo "Project ZIP selected: $ARCHIVE"
+
+          mkdir -p android-project
+
+          unzip -q "$ARCHIVE" -d android-project
+
+          SETTINGS=$(find android-project \
+            \( -name settings.gradle -o -name settings.gradle.kts \) \
+            -print -quit)
+
+          if [ -z "$SETTINGS" ]; then
+            echo "ERROR: Gradle settings file not found."
+            find android-project -maxdepth 4 -type f
+            exit 1
+          fi
+
+          PROJECT_DIR="$GITHUB_WORKSPACE/$(dirname "$SETTINGS")"
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Android project directory: $PROJECT_DIR"
+
+      # 7. Build Android APK
+      - name: Build debug APK
+        shell: bash
+        run: |
+          gradle -p "$PROJECT_DIR" \
+            --no-daemon \
+            --stacktrace \
+            assembleDebug
+
+      # 8. Find and prepare APK
+      - name: Prepare APK
+        shell: bash
+        run: |
+          mkdir -p apk-output
+
+          APK=$(find "$PROJECT_DIR" \
+            -path '*/build/outputs/apk/debug/*.apk' \
+            -type f -print -quit)
+
+          if [ -z "$APK" ]; then
+            echo "ERROR: APK was not generated."
+            exit 1
+          fi
+
+          cp "$APK" apk-output/369-BREAKOUT-ROULETTE.apk
+
+          echo "APK successfully prepared."
+
+      # 9. Upload APK
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 369-breakout-roulette-debug-apk
+          path: apk-output/369-BREAKOUT-ROULETTE.apk
+          if-no-files-found: error
+          retention-days: 14
+          
