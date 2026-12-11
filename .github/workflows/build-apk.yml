@@ -17,6 +17,10 @@ jobs:
   build-apk:
     runs-on: ubuntu-latest
 
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -27,101 +31,114 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Locate SDK manager
+      # Do not use android-actions/setup-android here.
+      # Locate the SDK manager already installed on the runner.
+      - name: Locate Android SDK manager
         shell: bash
         run: |
           set -e
 
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDK_ROOT="$ANDROID_HOME"
+          SDKMANAGER=""
 
-          SDKMANAGER="$(command -v sdkmanager || true)"
+          for candidate in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT/cmdline-tools/16.0/bin/sdkmanager" \
+            "$SDK_ROOT/tools/bin/sdkmanager"
+          do
+            if [ -f "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
 
           if [ -z "$SDKMANAGER" ]; then
-            SDKMANAGER=$(find "$SDK_ROOT" \
+            SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" \
               -type f -name sdkmanager 2>/dev/null \
-              | sort -V | tail -n 1)
+              | sort -V | tail -n 1 || true)
           fi
 
           if [ -z "$SDKMANAGER" ]; then
             echo "ERROR: sdkmanager not found."
-            echo "ANDROID_HOME=$SDK_ROOT"
-            ls -la "$SDK_ROOT" || true
+            find "$SDK_ROOT" -maxdepth 4 -type f \
+              -name sdkmanager 2>/dev/null || true
             exit 1
           fi
 
           echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
 
-          echo "Using SDK manager: $SDKMANAGER"
+          echo "Found: $SDKMANAGER"
 
-      - name: Accept licences and install SDK packages
+      - name: Accept Android licences
+        shell: bash
+        run: |
+          set -e
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+            --licenses >/dev/null 2>&1 || true
+
+      - name: Install Android SDK packages
         shell: bash
         run: |
           set -e
 
-          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-
-          "$SDKMANAGER" --install \
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
+            "platform-tools" \
             "platforms;android-35" \
-            "build-tools;35.0.0" \
-            "platform-tools"
+            "build-tools;35.0.0"
 
-      - name: Set up Gradle 8.9
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
 
-      - name: Extract and locate Android project
+      - name: Find and extract Android project ZIP
         id: project
         shell: bash
         run: |
           set -euo pipefail
 
+          ZIP_FILE="369_BREAKOUT_ROULETTE_COMPACT_TREND_DASHBOARD_SOURCE.zip"
+
+          if [ ! -f "$ZIP_FILE" ]; then
+            ZIP_FILE=$(find . -maxdepth 1 -type f \
+              -name "*.zip" -print -quit)
+          fi
+
+          if [ -z "$ZIP_FILE" ] || [ ! -f "$ZIP_FILE" ]; then
+            echo "ERROR: Project ZIP not found."
+            ls -la
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/roulette-project"
+          unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/roulette-project"
+
           PROJECT_DIR=""
 
-          if [ -f "settings.gradle" ] && [ -f "app/build.gradle" ]; then
-            PROJECT_DIR="$GITHUB_WORKSPACE"
-          else
-            ZIP_FILE="369_BREAKOUT_ROULETTE_COMPACT_TREND_DASHBOARD_SOURCE.zip"
+          while IFS= read -r -d '' SETTINGS; do
+            CANDIDATE="$(dirname "$SETTINGS")"
 
-            if [ ! -f "$ZIP_FILE" ]; then
-              ZIP_FILE=$(find . -maxdepth 1 -type f \
-                -name '*COMPACT*SOURCE*.zip' -print -quit)
+            if [ -f "$CANDIDATE/app/build.gradle" ] || \
+               [ -f "$CANDIDATE/app/build.gradle.kts" ]; then
+              PROJECT_DIR="$CANDIDATE"
+              break
             fi
+          done < <(
+            find "$RUNNER_TEMP/roulette-project" \
+              -type f \
+              \( -name settings.gradle -o -name settings.gradle.kts \) \
+              -print0
+          )
 
-            if [ -z "$ZIP_FILE" ] || [ ! -f "$ZIP_FILE" ]; then
-              echo "ERROR: Updated source ZIP not found."
-              ls -la
-              exit 1
-            fi
-
-            mkdir -p "$RUNNER_TEMP/roulette-source"
-            unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/roulette-source"
-
-            while IFS= read -r -d '' SETTINGS; do
-              CANDIDATE="$(dirname "$SETTINGS")"
-
-              if [ -f "$CANDIDATE/app/build.gradle" ]; then
-                PROJECT_DIR="$CANDIDATE"
-                break
-              fi
-            done < <(
-              find "$RUNNER_TEMP/roulette-source" \
-                -type f -name settings.gradle -print0
-            )
-
-            if [ -z "$PROJECT_DIR" ]; then
-              echo "ERROR: Android Gradle project not found."
-              find "$RUNNER_TEMP/roulette-source" -maxdepth 4 -type f
-              exit 1
-            fi
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: Android Gradle project not found."
+            find "$RUNNER_TEMP/roulette-project" -maxdepth 5 -type f
+            exit 1
           fi
 
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Using project: $PROJECT_DIR"
+          echo "Android project: $PROJECT_DIR"
 
       - name: Build debug APK
         shell: bash
@@ -134,11 +151,11 @@ jobs:
             --stacktrace \
             assembleDebug
 
-      - name: Upload APK artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: 369-BREAKOUT-ROULETTE-APK
-          path: ${{ steps.project.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk
+          path: ${{ steps.project.outputs.project_dir }}/**/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
           
